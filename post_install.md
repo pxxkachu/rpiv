@@ -426,29 +426,39 @@ EOF
 
 sudo tee /var/lib/caddy/Caddyfile >/dev/null <<'EOF'
 {
-    email admin@lehaus.io
-    default_bind {$TS_IP}
-    acme_dns porkbun {
-        api_key {env.PORKBUN_API_KEY}
-        api_secret_key {env.PORKBUN_SECRET_API_KEY}
-    }
+	email admin@lehaus.io
+	default_bind {$TS_IP}
+	acme_dns porkbun {
+		api_key {env.PORKBUN_API_KEY}
+		api_secret_key {env.PORKBUN_SECRET_API_KEY}
+	}
 }
+
 (tailnet) {
-    @blocked not remote_ip 100.64.0.0/10
-    respond @blocked "Unauthorized" 403
-    tls { resolvers 1.1.1.1 }
+	@blocked not remote_ip 100.64.0.0/10
+	respond @blocked "Unauthorized" 403
+
+	tls {
+		resolvers 1.1.1.1
+	}
 }
+
 (proxy_headers) {
-    header_up Host {host}
-    header_up X-Real-IP {remote_host}
+	header_up Host {host}
+	header_up X-Real-IP {remote_host}
 }
+
 dns.lehaus.io, dns.lehaus.me {
-    import tailnet
-    reverse_proxy 127.0.0.1:5380 { import proxy_headers }
+	import tailnet
+	reverse_proxy 127.0.0.1:5380 {
+		import proxy_headers
+	}
 }
 EOF
 sudo chown caddy:caddy /var/lib/caddy/Caddyfile
 ```
+
+Caddy requires block braces on their own lines — do **not** write `tls { resolvers … }` or `reverse_proxy … { import … }` on one line.
 
 In Technitium: **Web Service Local End Points** → **`127.0.0.1:5380` only** → save.
 
