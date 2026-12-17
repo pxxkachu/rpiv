@@ -2,67 +2,42 @@
 
 Technitium + Tailscale + Caddy on a Raspberry Pi 5 (**hostname `rpiv`**). Hardware / packages: [`parts.md`](parts.md).
 
-**How to use this doc:** run each **Install** block, then the **Confirm** block under it. Do not continue until the greps/`systemctl` checks match the **Expect** lines. Replace `<LAN_IP>` and `<TS_IP>` with your real addresses as you record them.
+You’re already comfortable with **Tailscale + Caddy + Porkbun** (same idea as `dxp480tp`). This doc keeps those short and spends the detail on **Technitium** (new if you’re coming from Pi-hole).
+
+Replace `<LAN_IP>` / `<TS_IP>` as you go. Where a command has a known-good result, it’s shown **inline** under the command (not in a table).
 
 ---
 
 ## Installation — flash from macOS
 
-**OS:** Raspberry Pi OS Lite (**64-bit**) only. Power: **5 V / 5 A** USB-C (not ~4.2 V).
+**OS:** Raspberry Pi OS Lite (**64-bit**). Power: **5 V / 5 A** USB-C.
 
-1. [Raspberry Pi Imager](https://www.raspberrypi.com/software/) (macOS).
-2. Device → **Raspberry Pi 5** · OS → **Raspberry Pi OS (other)** → **Lite (64-bit)**.
-3. Edit settings: hostname `rpiv`, user `admin`, SSH + your Mac public key, Ethernet preferred, locale e.g. `America/Chicago`.
-4. Write → eject → seat SD → power on with Ethernet.
-
-### Confirm — first SSH
-
-On your Mac:
+1. [Raspberry Pi Imager](https://www.raspberrypi.com/software/) → Pi 5 → **Lite (64-bit)**.
+2. Settings: hostname `rpiv`, user `admin`, SSH + Mac public key, Ethernet, locale.
+3. Write → seat SD → power on.
 
 ```bash
-ping -c 3 rpiv.local
-# or: ping -c 3 <LAN_IP from router>
-
 ssh admin@rpiv.local
 hostname
-```
+# rpiv
 
-| Check | Expect |
-|-------|--------|
-| `ping` | replies (0% packet loss) |
-| `ssh` | login **without** password if key was in Imager |
-| `hostname` | `rpiv` |
-
-Record Ethernet IP:
-
-```bash
 ip -br a | grep -vE 'lo|tailscale|wlan'
-# Expect a line like:  eth0  UP  192.168.x.y/24  ...
+# eth0 UP 192.168.x.y/24 ...   ← that IPv4 is <LAN_IP>
 ```
 
-Write that address down as `<LAN_IP>`. Prefer a **DHCP reservation** on the router for this MAC.
+DHCP-reserve `<LAN_IP>` on the router.
 
 ---
 
-## 0. Update, packages, SD-friendly defaults
-
-### Install
+## 0. Update, packages, SD defaults
 
 ```bash
 sudo apt update && sudo apt full-upgrade -y
 sudo raspi-config nonint do_hostname rpiv
-sudo apt install -y git curl dnsutils ethtool nano fail2ban earlyoom irqbalance
-sudo systemctl enable --now fail2ban earlyoom irqbalance
+sudo apt install -y git curl dnsutils ethtool nano earlyoom irqbalance
+sudo systemctl enable --now earlyoom irqbalance
+# reboot if kernel updated, then SSH back
 ```
-
-If the upgrade pulled a new kernel, reboot then SSH back in:
-
-```bash
-sudo reboot
-# wait ~30s, then: ssh admin@rpiv.local
-```
-
-SD write reduction:
 
 ```bash
 sudo mkdir -p /etc/systemd/journald.conf.d
@@ -76,58 +51,20 @@ sudo systemctl restart systemd-journald
 sudo mount -o remount,noatime /
 ```
 
-Package meanings → [`parts.md`](parts.md).
-
-**Ghostty:** if `sudo` errors on `TERM=xterm-ghostty`, add to `~/.bashrc` then `source ~/.bashrc`:
-
-```bash
-[[ "$TERM" == xterm-ghostty ]] && export TERM=xterm-256color
-```
-
-### Confirm — packages & services
-
-```bash
-hostname
-dpkg -l git curl dnsutils ethtool nano fail2ban earlyoom irqbalance | grep '^ii'
-systemctl is-active fail2ban earlyoom irqbalance
-systemctl is-enabled fail2ban earlyoom irqbalance
-dig -v 2>&1 | head -1
-command -v dig curl git
-grep -E 'Storage=volatile' /etc/systemd/journald.conf.d/volatile.conf
-findmnt -no OPTIONS / | tr ',' '\n' | grep noatime
-```
-
-| Command | Expect |
-|---------|--------|
-| `hostname` | `rpiv` |
-| `dpkg … \| grep '^ii'` | **8 lines**, each starting with `ii` (installed) |
-| `systemctl is-active …` | three lines: `active` `active` `active` |
-| `systemctl is-enabled …` | three lines: `enabled` (or `enabled-runtime`) |
-| `dig -v` | version string (proves `dnsutils` works) |
-| `command -v dig curl git` | three paths under `/usr/bin/…` |
-| `grep Storage=volatile` | `Storage=volatile` |
-| `findmnt … \| grep noatime` | `noatime` |
-
-If `dpkg` shows fewer than 8 `ii` lines, re-run the `apt install` line and check for errors.
+Ghostty: `[[ "$TERM" == xterm-ghostty ]] && export TERM=xterm-256color` in `~/.bashrc` if needed.
 
 ---
 
 ## 1. Free port 53
 
-### What this means
-
-DNS uses **port 53**. Only one process can own it. Pi OS’s `systemd-resolved` stub on `127.0.0.53:53` blocks Technitium — free the port first.
-
-### Install (disable stub)
-
-**Before** — see what holds :53 (often empty after a fresh Lite image, or `systemd-resolved`):
+Technitium must own **UDP/TCP 53**. Pi OS may run a `systemd-resolved` stub on `127.0.0.53:53` that blocks it.
 
 ```bash
-sudo ss -ulnp | grep ':53' || echo "OK: nothing on UDP/53 yet"
-sudo ss -tlnp | grep ':53' || echo "OK: nothing on TCP/53 yet"
+sudo ss -ulnp | grep ':53' || echo "OK: UDP/53 free"
+sudo ss -tlnp | grep ':53' || echo "OK: TCP/53 free"
 ```
 
-If you see `systemd-resolved` or `127.0.0.53`:
+If you see `systemd-resolved`:
 
 ```bash
 sudo mkdir -p /etc/systemd/resolved.conf.d
@@ -136,161 +73,55 @@ sudo tee /etc/systemd/resolved.conf.d/no-stub.conf >/dev/null <<'EOF'
 DNSStubListener=no
 EOF
 sudo systemctl restart systemd-resolved
-
-# Temporary public DNS until Technitium is up:
 echo -e 'nameserver 1.1.1.1\nnameserver 9.9.9.9' | sudo tee /etc/resolv.conf
 ```
 
-Remove leftovers from an old Pi-hole box (harmless if missing):
-
-```bash
-sudo systemctl disable --now pihole-FTL unbound named dnsmasq 2>/dev/null || true
-sudo apt purge -y pihole unbound 2>/dev/null || true
-```
-
-### Confirm — port 53 is free
-
 ```bash
 sudo ss -ulnp | grep ':53' || echo "OK: UDP/53 free"
-sudo ss -tlnp | grep ':53' || echo "OK: TCP/53 free"
-grep -n DNSStubListener /etc/systemd/resolved.conf.d/no-stub.conf
-resolvectl status 2>/dev/null | grep -i 'DNS Stub' || true
-ping -c 2 1.1.1.1
+# OK: UDP/53 free   (or no systemd-resolved line)
+grep DNSStubListener /etc/systemd/resolved.conf.d/no-stub.conf
+# DNSStubListener=no
 ```
-
-| Check | Expect |
-|-------|--------|
-| `ss … \| grep ':53'` | **no output**, or your `OK: … free` echo — **not** `systemd-resolved` |
-| `grep DNSStubListener` | `DNSStubListener=no` |
-| `ping 1.1.1.1` | replies (internet still works via temporary resolv.conf) |
-
-**Fail:** still see `users:(("systemd-resolved"…` on `:53` → stub not disabled; re-check the drop-in and `systemctl restart systemd-resolved`.
 
 ---
 
-## 2. Harden SSH
+## 2. Tailscale
 
-### Why
-
-Key-only login, no root SSH — this host is always on and reachable over Tailscale. Keep your **current** SSH session open until a **second** login works.
-
-### Install
-
-```bash
-mkdir -p ~/.ssh && chmod 700 ~/.ssh
-# confirm your key is present:
-wc -l ~/.ssh/authorized_keys
-chmod 600 ~/.ssh/authorized_keys
-
-sudo mkdir -p /etc/ssh/sshd_config.d
-sudo tee /etc/ssh/sshd_config.d/99-hardening.conf >/dev/null <<'EOF'
-PermitRootLogin no
-PasswordAuthentication no
-KbdInteractiveAuthentication no
-PubkeyAuthentication yes
-X11Forwarding no
-AllowTcpForwarding no
-EOF
-
-sudo sshd -t && echo "sshd config OK"
-sudo systemctl reload ssh
-```
-
-### Confirm — hardening applied + second login
-
-**On the Pi** (existing session):
-
-```bash
-grep -E '^(PermitRootLogin|PasswordAuthentication|PubkeyAuthentication)' /etc/ssh/sshd_config.d/99-hardening.conf
-sudo sshd -T | grep -E '^(permitrootlogin|passwordauthentication|pubkeyauthentication|kbdinteractiveauthentication) '
-```
-
-| Check | Expect |
-|-------|--------|
-| `grep` file | `PermitRootLogin no` · `PasswordAuthentication no` · `PubkeyAuthentication yes` |
-| `sshd -T \| grep …` | `permitrootlogin no` · `passwordauthentication no` · `pubkeyauthentication yes` · `kbdinteractiveauthentication no` |
-
-**On your Mac** (new terminal — do not close the first SSH yet):
-
-```bash
-ssh -o PreferredAuthentications=publickey -o PasswordAuthentication=no admin@rpiv.local 'echo KEY_LOGIN_OK && hostname'
-```
-
-| Check | Expect |
-|-------|--------|
-| Second SSH | prints `KEY_LOGIN_OK` and `rpiv` |
-| Password prompt | **must not** appear |
-
-**Fail:** `Permission denied (publickey)` → fix `authorized_keys` / Imager key before closing the first session. Only then is it safe to rely on hardening.
-
-```bash
-systemctl is-active fail2ban
-sudo fail2ban-client status sshd 2>/dev/null || sudo fail2ban-client status
-```
-
-Expect `fail2ban` → `active`, and a jail list that includes `sshd` (exact jail name can vary).
-
----
-
-## 3. Tailscale
-
-LAN DNS stays on `<LAN_IP>:53`. Tailscale is for admin UI + Caddy bind.
-
-### Install
+Same role as on the NAS: admin path + Caddy bind. LAN clients still use `<LAN_IP>:53` for DNS.
 
 ```bash
 curl -fsSL https://tailscale.com/install.sh | sh
 sudo systemctl enable --now tailscaled
 sudo tailscale up
-# complete the URL/login in the browser if prompted
 tailscale ip -4
-tailscale status | head -20
+# 100.x.y.z   ← <TS_IP>
 ```
 
-Save the printed `100.x.y.z` as `<TS_IP>`.
-
-Update hosts:
-
 ```bash
-# show MagicDNS name if present:
-tailscale status --json 2>/dev/null | grep -i 'DNSName' | head -5 || true
-
 sudo tee /etc/hosts >/dev/null <<EOF
 127.0.0.1   localhost
 127.0.1.1   rpiv.localdomain rpiv
-
 ::1         localhost ip6-localhost ip6-loopback
-
 $(tailscale ip -4)     rpiv
 EOF
-# Optionally add the full Tailscale DNS name on the last line too.
-cat /etc/hosts
 ```
-
-### Confirm — Tailscale up
-
-```bash
-systemctl is-active tailscaled
-tailscale status | grep -E 'rpiv|linux' | head -5
-tailscale ip -4 | grep -E '^100\.'
-ip -4 -o addr show | awk '{print $4}' | grep '^100\.'
-# From Mac on the same tailnet:
-#   ssh admin@$(tailscale ip -4)   # run that IP from the Pi output
-```
-
-| Check | Expect |
-|-------|--------|
-| `is-active tailscaled` | `active` |
-| `tailscale ip -4 \| grep '^100\.'` | one line like `100.x.y.z` |
-| `ip … \| grep '^100\.'` | same `100.x…` with `/32` or similar |
-| `tailscale status` | this node listed, not `offline` |
-| SSH from Mac via `<TS_IP>` | login works |
-
-**Fail:** `tailscale ip -4` empty → finish `tailscale up` login; check `journalctl -u tailscaled -n 30`.
 
 ---
 
-## 4. Technitium DNS Server
+## 3. Technitium — install & first login
+
+### Pi-hole mental model → Technitium
+
+| Pi-hole world | Technitium |
+|---------------|------------|
+| Pi-hole blocks ads; needs an upstream (or Unbound) | **One app**: blocking **and** recursive resolver |
+| Unbound = recursive | Leave **Forwarders empty** = built-in recursion |
+| Admin UI `:80` / lighttpd | Admin UI **`:5380`** (later behind Caddy) |
+| Gravity / blocklists | **Settings → Blocking** (URLs or Quick Add) |
+| Query log | **Apps → Query Logs (Sqlite)** (use in-memory on SD) |
+| Local DNS records | **Zones** (optional; skip for basic ad-block) |
+
+You do **not** install Unbound. Technitium talks to the internet’s root/TLD servers itself (like Unbound did).
 
 ### Install
 
@@ -298,56 +129,127 @@ ip -4 -o addr show | awk '{print $4}' | grep '^100\.'
 curl -sSL https://download.technitium.com/dns/install.sh | sudo bash
 ```
 
-Wait until the script finishes without error, then:
-
-```bash
-systemctl status dns --no-pager
-sudo ss -ulnp | grep ':53'
-sudo ss -tlnp | grep ':5380'
-```
-
-Open on your Mac/LAN browser: `http://<LAN_IP>:5380/`  
-Login `admin` / `admin` → **change password immediately**.
-
-### Confirm — service + ports after install
-
 ```bash
 systemctl is-active dns
-systemctl is-enabled dns
-sudo ss -ulnp | grep -E ':53\b'
-sudo ss -tlnp | grep -E ':5380\b'
+# active
+
+sudo ss -ulnp | grep ':53'
+# ... :53 ... users:(("dotnet"...   (or similar dns process)
+
+sudo ss -tlnp | grep ':5380'
+# ... :5380 ...
+
 dig +short example.com @127.0.0.1
-dig +short example.com @<LAN_IP>
+# 93.184.216.34   (or other A records — not empty / not timeout)
 ```
 
-| Check | Expect |
-|-------|--------|
-| `is-active dns` | `active` |
-| `is-enabled dns` | `enabled` |
-| `ss` UDP `:53` | line containing `:53` and a process (often `dotnet` / dns) — **not** empty |
-| `ss` TCP `:5380` | listening (may be `*:5380` until you lock to localhost in UI) |
-| `dig @127.0.0.1` | one or more IPs for `example.com` (not blank, not `connection timed out`) |
-| `dig @<LAN_IP>` | same |
+If `dns` is failed or dig times out: `sudo journalctl -u dns -n 50 --no-pager` and re-check §1.
 
-**Fail:** `dig` times out but `dns` is active → still something wrong with bind addresses; check Technitium **Settings → DNS Server Local End Points** includes `0.0.0.0:53` or `<LAN_IP>:53` and `127.0.0.1:53`.  
-**Fail:** `dns` failed / port 53 in use → go back to §1; `sudo journalctl -u dns -n 50 --no-pager`.
+### First login
 
-### UI settings (then re-confirm)
+Browser: `http://<LAN_IP>:5380/`
 
-In the web console:
+- User `admin` / password `admin`
+- **Change the password immediately** (stops auto-login)
+- You’ll live in this UI for the rest of §3
 
-| Area | Set |
-|------|-----|
-| Forwarders | **Empty** (recursive) |
-| DNS Local End Points | `<LAN_IP>:53` + `127.0.0.1:53` |
-| Web Service Local End Points | leave reachable for now; later **`127.0.0.1:5380` only** after Caddy |
-| Cache Maximum Entries | 100000–250000 |
-| Serve Stale / Prefetch | On |
-| Logging | minimize file logs; **In-Memory Stats** on |
-| Query Logs (Sqlite) | `useInMemoryDb: true` (see JSON below) |
-| Blocking | Hagezi URLs from [`parts.md`](parts.md) |
+---
 
-Query Logs config (Apps → Query Logs Sqlite → Config):
+## 4. Technitium — configure (walkthrough)
+
+Do these in the web UI after login. Save where the UI asks; restart only when noted.
+
+### 4a. What the main pages are
+
+| UI area | Purpose |
+|---------|---------|
+| **Dashboard** | Live stats: queries/sec, cache hits, blocked % |
+| **Zone** | Authoritative / local names (home.arpa, etc.) — optional |
+| **Cached Zones** | What’s in the resolver cache right now |
+| **DNS Client** | Built-in dig — test a name and see *which list* blocked it |
+| **Settings** | Server identity, listeners, forwarders, cache, logging |
+| **Blocking** / **Blocked** / **Allowed** | Lists + manual allow/deny |
+| **Apps** | Plugins (Query Logs Sqlite is the important one on a Pi) |
+| **Administration** | Users, cluster (later with `rpib`) |
+
+### 4b. Settings → DNS Settings (listeners & recursion)
+
+**Forwarders**  
+Leave **empty**.  
+- Empty = recursive (Unbound replacement).  
+- If you paste `1.1.1.1` here, you *stop* recursing and become “Pi-hole-style → public DNS” again.
+
+**DNS Server Local End Points** (where queries are accepted on port 53)  
+Set at least:
+
+- `127.0.0.1:53` — this Pi can resolve via localhost  
+- `<LAN_IP>:53` — phones/PCs/router can use this box  
+
+Optional later: `<TS_IP>:53` if tailnet devices should query DNS over Tailscale.
+
+**Web Service Local End Points** (admin UI)  
+For now leave something reachable on the LAN (`0.0.0.0:5380` or `<LAN_IP>:5380`) so you can finish setup.  
+**After Caddy works (§6):** change this to **`127.0.0.1:5380` only** so the UI is only via `https://dns.lehaus.io`.
+
+**Optional Protocols** (DoH / DoT / DoQ *server*)  
+Leave **off**. Those are for *hosting* encrypted DNS on 443/853. Caddy already uses Tailscale `:443` for the UI.
+
+```bash
+dig +short example.com @<LAN_IP>
+# same style of A records as @127.0.0.1
+```
+
+### 4c. Settings → Cache (make it feel fast)
+
+Recursive mode already returns real TTLs (better than short forwarder TTLs). With 8 GB RAM, grow the cache:
+
+| Setting | Suggested | Why |
+|---------|-----------|-----|
+| Cache Maximum Entries | `100000`–`250000` | Default 10k is tiny for a home LAN |
+| Serve Stale | On | Answer from expired cache if refresh is slow |
+| Serve Stale TTL | up to 7 days | How long stale answers may be reused |
+| Serve Stale Max Wait | ~1800 ms (default) | Prefer fresh data; don’t set `0` unless you care about hit-rate vanity |
+| Prefetch / Auto Prefetch | On | Refresh popular names before they expire |
+| Auto Prefetch Eligibility | ~15–30 hits/hour | Too low = constant background refresh |
+
+You should notice snappier first loads vs Pi-hole → public upstream once this settles.
+
+### 4d. Blocking (replaces Pi-hole gravity)
+
+**Settings → Blocking** (or the Blocking panel):
+
+1. Enable blocking.
+2. Paste list URLs (Hagezi **wildcard** / `*-onlydomains.txt` — best for Technitium). Start with:
+
+```text
+https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard/pro-onlydomains.txt
+https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard/doh-vpn-proxy-bypass-onlydomains.txt
+```
+
+3. Save and wait for sync (Dashboard / Blocking shows counts & “last updated”).
+4. Stronger later: swap `pro` → `ultimate`. Optional TIF is large (RAM spike on reload).
+
+**Blocked** / **Allowed** = manual denylist / allowlist (like Pi-hole’s).  
+Import any customs you had on Pi-hole here.
+
+**DNS Client** tool: query a name → see if it was blocked and by which list.
+
+```bash
+dig +short google.com @127.0.0.1
+# 142.x.x.x   (or similar — must still work)
+
+# After lists sync, a tracker domain often returns 0.0.0.0 / NXDOMAIN instead of a real ad CDN:
+dig +short doubleclick.net @127.0.0.1
+# 0.0.0.0     (typical block answer — exact form can vary)
+```
+
+### 4e. Logging & Query Logs (protect the microSD)
+
+Default **Query Logs (Sqlite) on disk** can write **tens of GB/day** and wear the card.
+
+1. **Settings → Logging** — turn off or minimize *file* logs.  
+2. Enable **In-Memory Stats** (Dashboard still works; stats reset on reboot).  
+3. **Apps → Query Logs (Sqlite) → Config** — prefer RAM:
 
 ```json
 {
@@ -362,64 +264,75 @@ Query Logs config (Apps → Query Logs Sqlite → Config):
 }
 ```
 
+- `useInMemoryDb: true` → Query Log UI still works; history **clears on restart**.  
+- Or `"enableLogging": false` if you never open Query Log.  
+- Never enable `enableVacuum` on SD.
+
 ```bash
 sudo systemctl restart dns
 sleep 2
 dig +short example.com @127.0.0.1
-# Blocking smoke test — pick a domain your list should sinkhole (after lists sync):
-# dig +short doubleclick.net @127.0.0.1
-# Expect 0.0.0.0 or NXDOMAIN / empty A depending on block type — not a real CDN IP
+# A records again after restart
 ```
 
-Confirm lists loaded (UI Dashboard / Blocking shows domain counts & last updated). From CLI after sync:
+### 4f. Optional features (skip on day one)
 
-```bash
-# Should still resolve normally:
-dig +short google.com @127.0.0.1 | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'
-```
-
-Expect at least one IPv4 line for `google.com`.
+| Feature | When you care |
+|---------|----------------|
+| **Zones** | Local names (`nas.home.arpa`) or split DNS |
+| **DHCP** | Technitium as LAN DHCP (you’re using the router — skip) |
+| **Cluster** | When [`rpib`](../rpib) joins as secondary |
+| **Apps** (Block Page, etc.) | Nice-to-have; not required for Pi-hole replacement |
 
 ---
 
 ## 5. Point the Pi at itself
 
-### Install
+### Why
+
+In §1 you temporarily set `1.1.1.1` in `resolv.conf` so `apt` worked.  
+Now Technitium is running — the Pi should use **itself** (`127.0.0.1`) as DNS so:
+
+- This host gets the same blocking/cache as the rest of the LAN  
+- You’re not dependent on Cloudflare for local resolution  
+- `dig example.com` (no `@`) exercises the real path clients will use  
+
+This does **not** replace router DHCP DNS for phones/PCs — that’s §7. This is only **the Pi’s own** resolver setting.
+
+### Do it (NetworkManager)
 
 ```bash
 IFACE="$(ip -br link | awk '/UP/ && $1 !~ /lo|tailscale|wlan/ {print $1; exit}')"
 echo "Using interface: $IFACE"
-# NetworkManager path (Bookworm+ Lite usually):
-sudo nmcli connection show
-sudo nmcli -g NAME,DEVICE connection show --active
+
 CONN="$(nmcli -t -f NAME,DEVICE connection show --active | grep ":${IFACE}$" | cut -d: -f1 | head -1)"
 echo "Using connection: $CONN"
+
 sudo nmcli connection modify "$CONN" ipv4.dns "127.0.0.1" ipv4.ignore-auto-dns yes
 sudo nmcli connection up "$CONN"
 ```
 
-If `nmcli` is missing, use `dhcpcd` instead (`static domain_name_servers=127.0.0.1` in `/etc/dhcpcd.conf`).
-
-### Confirm — host uses Technitium
+If there’s no `nmcli`, set `static domain_name_servers=127.0.0.1` in `/etc/dhcpcd.conf` and restart `dhcpcd`.
 
 ```bash
-nmcli -f IP4.DNS connection show "$CONN" 2>/dev/null || true
-grep -E 'nameserver' /etc/resolv.conf
-dig +short example.com          # no @ — uses system resolver
-dig +short example.com @127.0.0.1
-```
+nmcli -f IP4.DNS connection show "$CONN"
+# IP4.DNS: 127.0.0.1
 
-| Check | Expect |
-|-------|--------|
-| `IP4.DNS` / resolv.conf | `127.0.0.1` (not only `1.1.1.1`) |
-| `dig example.com` (no @) | returns IPs |
-| Same as `@127.0.0.1` | yes |
+grep nameserver /etc/resolv.conf
+# nameserver 127.0.0.1
+
+dig +short example.com
+# A records (system resolver → Technitium)
+
+dig +short example.com @127.0.0.1
+# same
+```
 
 ---
 
-## 6. Caddy HTTPS (`dns.lehaus.io` / `.me`)
+## 6. Caddy + Porkbun (short — same pattern as NAS)
 
-### Install Caddy binary
+Arm64 binary + Porkbun module; bind Tailscale IP; proxy `127.0.0.1:5380`.
 
 ```bash
 sudo useradd --system --home-dir /var/lib/caddy --shell /usr/sbin/nologin caddy 2>/dev/null || true
@@ -428,50 +341,29 @@ sudo passwd --lock caddy
 
 curl -fsSL -o /tmp/caddy \
   "https://caddyserver.com/api/download?os=linux&arch=arm64&p=github.com%2Fcaddy-dns%2Fporkbun"
-chmod +x /tmp/caddy
-sudo install -m 755 /tmp/caddy /usr/local/bin/caddy
-rm /tmp/caddy
-/usr/local/bin/caddy version
+sudo install -m 755 /tmp/caddy /usr/local/bin/caddy && rm /tmp/caddy
 /usr/local/bin/caddy list-modules | grep -i porkbun
+# dns.providers.porkbun   (or similar — must match)
 ```
-
-| Check | Expect |
-|-------|--------|
-| `caddy version` | version string, arch `arm64` / `linux` |
-| `list-modules \| grep -i porkbun` | a line containing `porkbun` (module present) |
-
-**Fail:** no porkbun line → wrong binary; re-download the URL above.
-
-### Secrets + Tailscale env
 
 ```bash
 sudo nano /var/lib/caddy/porkbun.env
-# PORKBUN_API_KEY=pk1_...
-# PORKBUN_SECRET_API_KEY=sk1_...
-sudo chown caddy:caddy /var/lib/caddy/porkbun.env
-sudo chmod 600 /var/lib/caddy/porkbun.env
+# PORKBUN_API_KEY=...
+# PORKBUN_SECRET_API_KEY=...
+sudo chown caddy:caddy /var/lib/caddy/porkbun.env && sudo chmod 600 /var/lib/caddy/porkbun.env
 
 echo "TS_IP=$(tailscale ip -4)" | sudo tee /var/lib/caddy/tailscale.env >/dev/null
-sudo chown caddy:caddy /var/lib/caddy/tailscale.env
-sudo chmod 600 /var/lib/caddy/tailscale.env
+sudo chown caddy:caddy /var/lib/caddy/tailscale.env && sudo chmod 600 /var/lib/caddy/tailscale.env
+grep '^TS_IP=100\.' /var/lib/caddy/tailscale.env
+# TS_IP=100.x.y.z
 ```
 
-Porkbun (both `lehaus.io` and `lehaus.me`): create **A** `dns` → `<TS_IP>`.
+Porkbun (both TLDs): **A** `dns` → `<TS_IP>`.
 
 ```bash
-grep -E '^PORKBUN_' /var/lib/caddy/porkbun.env | sed 's/=.*/=***hid***/'
-grep -E '^TS_IP=100\.' /var/lib/caddy/tailscale.env
-# From a tailnet device:
 dig +short dns.lehaus.io
-dig +short dns.lehaus.me
+# 100.x.y.z
 ```
-
-| Check | Expect |
-|-------|--------|
-| `grep TS_IP` | `TS_IP=100.x.y.z` |
-| `dig +short dns.lehaus.io` | your `<TS_IP>` (may take a minute to propagate) |
-
-### Units + Caddyfile
 
 ```bash
 sudo tee /usr/local/bin/caddy-wait-tailscale-ip >/dev/null <<'EOF'
@@ -541,18 +433,15 @@ sudo tee /var/lib/caddy/Caddyfile >/dev/null <<'EOF'
         api_secret_key {env.PORKBUN_SECRET_API_KEY}
     }
 }
-
 (tailnet) {
     @blocked not remote_ip 100.64.0.0/10
     respond @blocked "Unauthorized" 403
     tls { resolvers 1.1.1.1 }
 }
-
 (proxy_headers) {
     header_up Host {host}
     header_up X-Real-IP {remote_host}
 }
-
 dns.lehaus.io, dns.lehaus.me {
     import tailnet
     reverse_proxy 127.0.0.1:5380 { import proxy_headers }
@@ -561,112 +450,59 @@ EOF
 sudo chown caddy:caddy /var/lib/caddy/Caddyfile
 ```
 
-In Technitium UI set **Web Service Local End Points** to **`127.0.0.1:5380` only**, save, then:
+In Technitium: **Web Service Local End Points** → **`127.0.0.1:5380` only** → save.
 
 ```bash
 sudo systemctl restart dns
 sudo systemctl daemon-reload
 sudo systemctl enable --now caddy-wait-tailscale-ip.service caddy.service
-```
 
-### Confirm — Caddy + HTTPS
+systemctl is-active caddy
+# active
 
-```bash
-systemctl is-active caddy-wait-tailscale-ip caddy
-systemctl is-enabled caddy
 sudo ss -tlnp | grep caddy
-# Expect 100.x.y.z:443 — not 0.0.0.0:443
+# 100.x.y.z:443 ...caddy...
 
 sudo ss -tlnp | grep ':5380'
-# Expect 127.0.0.1:5380 only (after UI lock-down)
+# 127.0.0.1:5380
 
-/usr/local/bin/caddy validate --config /var/lib/caddy/Caddyfile
-curl -sI https://dns.lehaus.io | head -5
-curl -sI https://dns.lehaus.me | head -5
+curl -sI https://dns.lehaus.io | head -3
+# HTTP/2 200   (or 302)
 ```
 
-| Check | Expect |
-|-------|--------|
-| `is-active caddy…` | `active` / `active` |
-| `ss … grep caddy` | listen on **`100.…:443`** |
-| `ss … :5380` | **`127.0.0.1:5380`** (not `*:5380`) |
-| `caddy validate` | `Valid configuration` |
-| `curl -sI https://dns.lehaus.io` | `HTTP/2 200` (or `302`/`307` into the app) — **not** `000` / TLS error |
-| Browser on tailnet | Technitium login at `https://dns.lehaus.io` |
-
-**Fail:** cert errors → Porkbun API key/domain API access; `journalctl -u caddy -n 50 --no-pager` and look for `porkbun` / ACME.  
-**Fail:** `502` → Technitium not on `127.0.0.1:5380`; fix Web Service Local End Points.  
-**Fail:** Caddy listens on `*:443` → `TS_IP` env missing; re-check `tailscale.env`.
+Use `https://dns.lehaus.io` on the tailnet from now on (not bare `:5380`).
 
 ---
 
-## 7. Cut over LAN clients
+## 7. Cut over LAN + decommission Pi-hole
 
-### Install (router)
-
-1. Router DHCP → DNS server = `<LAN_IP>` of `rpiv`.
-2. Renew a client lease (or reboot phone/laptop).
-
-### Confirm — from a LAN client (not the Pi)
+1. Router DHCP DNS → `<LAN_IP>` of `rpiv`.  
+2. Renew a client lease.
 
 ```bash
-# On Mac after renewing DHCP:
-dig example.com
+# on a LAN Mac after renew:
 dig example.com @<LAN_IP>
-scutil --dns 2>/dev/null | grep -A2 'nameserver\[[0-9]*\]' | head -20
-# Expect your <LAN_IP> among DNS servers
+# A records
+
+scutil --dns 2>/dev/null | grep 'nameserver\[' | head -10
+# should include <LAN_IP>
 ```
 
-| Check | Expect |
-|-------|--------|
-| Client DNS | `<LAN_IP>` |
-| Browse | pages load; ads reduced if block lists synced |
-| Technitium Dashboard | query count rising |
+Technitium Dashboard should show rising query counts. When [`rpib`](../rpib) exists: **Administration → Cluster → New Cluster**, then join from `rpib`.
 
-When [`rpib`](../rpib) exists: Admin → **Cluster → New Cluster**, then join from `rpib`. DHCP DNS = `rpiv` then `rpib`.
+After that looks good: remove old DHCP DNS / stop Pi-hole on `rpcmiv` / drop old Tailscale node.
 
 ---
 
-## 8. Decommission `rpcmiv`
-
-Only after §7 looks good: remove old DHCP DNS, stop Pi-hole/Unbound on the old Pi, delete temporary `pihole.*` DNS if you added them, remove old Tailscale node.
-
----
-
-## Final greps — whole stack healthy
-
-Run on `rpiv` anytime:
+## Quick health paste
 
 ```bash
-echo "=== hostname ===" && hostname
-echo "=== services ===" && systemctl is-active dns tailscaled caddy fail2ban
-echo "=== DNS :53 ===" && sudo ss -ulnp | grep ':53'
-echo "=== console localhost ===" && sudo ss -tlnp | grep '127.0.0.1:5380'
-echo "=== Caddy :443 on TS ===" && sudo ss -tlnp | grep caddy
-echo "=== dig local ===" && dig +short example.com @127.0.0.1
-echo "=== dig LAN ===" && dig +short example.com @"$(ip -4 -o addr show scope global | awk '!/tailscale/ {print $4; exit}' | cut -d/ -f1)"
-echo "=== HTTPS ===" && curl -sI https://dns.lehaus.io | head -3
-echo "=== SSH harden ===" && sudo sshd -T | grep -E '^(passwordauthentication|permitrootlogin) '
-echo "=== packages ===" && dpkg -l git curl dnsutils fail2ban | grep '^ii'
+systemctl is-active dns tailscaled caddy
+# active active active
+
+sudo ss -ulnp | grep ':53'
+sudo ss -tlnp | grep '127.0.0.1:5380'
+sudo ss -tlnp | grep caddy
+dig +short example.com @127.0.0.1
+curl -sI https://dns.lehaus.io | head -2
 ```
-
-**All green looks like:**
-
-```text
-rpiv
-active / active / active / active
-…:53… (dns process)
-127.0.0.1:5380
-100.x.x.x:443 …caddy…
-(one or more A records)
-(one or more A records)
-HTTP/2 200   (or 302)
-passwordauthentication no
-permitrootlogin no
-ii  curl …
-ii  dnsutils …
-ii  fail2ban …
-ii  git …
-```
-
-**Updates later:** `sudo apt full-upgrade -y` · re-run Technitium `install.sh` · re-download Caddy arm64+porkbun when bumping.
