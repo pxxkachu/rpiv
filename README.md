@@ -1,100 +1,47 @@
 # rpiv — Technitium DNS + Tailscale + Caddy
 
-Raspberry Pi 5 runbook: replace **Pi-hole + Unbound + Tailscale + Caddy** with **Technitium DNS Server + Tailscale + Caddy** (Porkbun DNS-01), in the same style as [`dxp480tp`](../dxp480tp).
+Primary DNS Pi: replace **Pi-hole + Unbound** with **Technitium**, keep **Tailscale + Caddy** (Porkbun), same pattern as [`dxp480tp`](../dxp480tp). Monitoring UI: **[Resolvr](https://github.com/bassem-elsodany/resolvr-dns-dashboard)**.
 
-**Hostname:** `rpiv` · **Role:** network-wide recursive DNS, ad/malware blocking, HTTPS admin UI on the tailnet · **OS:** Raspberry Pi OS Lite (64-bit)
+| | |
+|--|--|
+| **Hostname** | `rpiv` |
+| **OS** | Raspberry Pi OS Lite (64-bit) |
+| **Hardware** | Pi 5 · 8 GB · 64 GB Endurance microSD — [`parts.md`](parts.md) |
+| **UI** | `https://dns.lehaus.io` / `dns.lehaus.me` |
+| **Dashboard** | `https://resolvr.lehaus.io` / `resolvr.lehaus.me` |
+| **Pair** | [`rpib`](../rpib) (Technitium secondary + media backup) |
 
-| Hardware | Spec |
-|----------|------|
-| Board | Raspberry Pi **5** |
-| RAM | **8 GB** |
-| Storage | **64 GB** Samsung High / PRO **Endurance** microSD |
+## Docs
 
-Sibling machines: [`rpib`](../rpib) (Technitium **secondary** + `/media` btrfs backup) · [`dxp480tp`](../dxp480tp) (NAS / media) · [`mjolnir`](../mjolnir) (workstation). Older hostname **`rpcmiv`** (Pi-hole era) is retired; Porkbun/UI names move from `pihole.*` → `dns.*`.
-
-BOM / list baseline → [`parts.md`](parts.md). SD-wear + cache/blocklist tuning → [`post_install.md`](post_install.md) §5. Cluster primary init → same doc (pair with [`rpib`](../rpib)).
-
----
-
-## Why this stack
-
-| Before (`rpcmiv`) | After (`rpiv`) |
-|-------------------|----------------|
-| Pi-hole (blocking + UI) | **Technitium** blocking + UI + zones |
-| Unbound (recursive) | **Technitium** built-in recursive resolver |
-| Tailscale | Tailscale (unchanged) |
-| Caddy + Porkbun | Caddy + Porkbun (arm64; same pattern as NAS) |
-
-Technitium collapses Pi-hole + Unbound into one daemon, keeps recursive resolution on-box (no third-party forwarder required), and exposes a single web console behind Caddy.
-
----
+| File | What |
+|------|------|
+| [`parts.md`](parts.md) | Hardware, stack, packages (needed vs optional), block lists |
+| [`post_install.md`](post_install.md) | Flash → Technitium walkthrough → Caddy → Resolvr; expected outputs inline under commands |
 
 ## Setup path
 
 ```
-1. Image Pi OS Lite 64-bit   →  README / post_install § Installation
-2. First boot + SSH          →  post_install § 0–2
-3. Tailscale + harden SSH    →  post_install § 3–4
-4. Technitium                →  post_install § 5–6
-5. Caddy (Porkbun)           →  post_install § 7
-6. Cut over clients / DNS    →  post_install § 8–9
-7. Decommission Pi-hole box  →  post_install § 10
+1. Flash Pi OS Lite 64-bit     →  post_install § Installation
+2. Update / packages / SD      →  post_install § 0
+3. Free port 53                →  post_install § 1
+4. Tailscale                   →  post_install § 2
+5. Technitium install + UI     →  post_install § 3–4  ← main learning section
+6. Point Pi at itself          →  post_install § 5
+7. Caddy + Porkbun (short)     →  post_install § 6
+8. Resolvr dashboard           →  post_install § 7
+9. Cut over / decommission     →  post_install § 8
 ```
 
-| Doc | Purpose |
-|-----|---------|
-| **[`post_install.md`](post_install.md)** | Full copy-paste guide (flash → stack → cutover + SD/perf) |
-| **[`performance.md`](performance.md)** | DNS-box extras; SSD deep-dive → [`../rpib/performance.md`](../rpib/performance.md) |
-| **[`lab-baseline.md`](lab-baseline.md)** | Packages to keep in sync with `dxp480tp` / `rpib` |
-| **[`parts.md`](parts.md)** | Hardware + Hagezi list baseline |
-
----
+Technitium is expanded for Pi-hole migrants. Tailscale/Caddy stay short if you already know the NAS pattern.
 
 ## Agent quick reference
 
 ```yaml
 machine: rpiv
-role: dns
-os: Raspberry Pi OS Lite 64-bit (Debian)
-hostname: rpiv
-hardware:
-  board: Raspberry Pi 5
-  ram_gb: 8
-  storage: 64GB Samsung High Endurance microSD
-replaces: rpcmiv (pihole + unbound)
-stack:
-  dns: Technitium DNS Server (recursive + block lists)
-  vpn: Tailscale
-  https: Caddy + caddy-dns/porkbun (arm64), bind Tailscale IP only
-sd_wear:
-  - disable Settings→Logging file logs
-  - enable in-memory stats
-  - Query Logs Sqlite useInMemoryDb: true (or disable)
-  - journald volatile; avoid enableVacuum
-cache:
-  - empty forwarders (recursive)
-  - raise Cache Maximum Entries
-  - Serve Stale on; prefetch/auto-prefetch on
-blocklists: Hagezi wildcard *-onlydomains (pro or ultimate + doh-vpn-proxy-bypass)
-urls:
-  - https://dns.lehaus.io
-  - https://dns.lehaus.me
-ports:
-  dns: "53/udp+tcp (LAN + optional Tailscale)"
-  console: "127.0.0.1:5380 (Caddy reverse_proxy)"
-cluster_role: primary
+role: dns-primary
+os: Raspberry Pi OS Lite 64-bit
+stack: [technitium, tailscale, caddy+porkbun, resolvr-native]
+urls: [https://dns.lehaus.io, https://dns.lehaus.me, https://resolvr.lehaus.io, https://resolvr.lehaus.me]
 pair: ../rpib
-siblings:
-  - ../rpib
-  - ../dxp480tp
-  - ../mjolnir
+siblings: [../dxp480tp, ../mjolnir]
 ```
-
----
-
-## Naming
-
-| Host | Role |
-|------|------|
-| **`rpiv`** | Primary Technitium + Tailscale + Caddy (`dns.lehaus.io`) |
-| **`rpib`** | Secondary Technitium node + SATA HAT btrfs RAID0 backup of NAS `/media` |
