@@ -429,7 +429,7 @@ Caddy requires block braces on their own lines — do **not** write `tls { resol
 # Install (1) a oneshot that waits until `$TS_IP` is up so Caddy doesn’t
 # bind-fail at boot, (2) the hardened `caddy.service`, (3) the Caddyfile: ACME via
 # Porkbun, bind only the Tailscale IP, allow only `100.64.0.0/10`, reverse-proxy
-# Technitium (:5380) and Resolvr (:8787).
+# Technitium console on :5380.
 
 sudo tee /usr/local/bin/caddy-wait-tailscale-ip >/dev/null <<'EOF'
 #!/bin/bash
@@ -519,20 +519,11 @@ dns.lehaus.io, dns.lehaus.me {
 		import proxy_headers
 	}
 }
-
-resolvr.lehaus.io, resolvr.lehaus.me {
-	import tailnet
-	reverse_proxy 127.0.0.1:8787 {
-		import proxy_headers
-	}
-}
 EOF
 sudo chown caddy:caddy /var/lib/caddy/Caddyfile
 ```
 
 In Technitium: **Web Service Local End Points** → **`127.0.0.1:5380` only** → save. That closes the LAN-open admin UI so only Caddy (on the tailnet) can reach it.
-
-Porkbun (both TLDs): **A** `resolvr` → `<TS_IP>` (same IP as `dns`).
 
 ```bash
 # Restart Technitium with localhost-only UI, enable Caddy units, and verify
@@ -553,156 +544,54 @@ sudo ss -tlnp | grep ':5380'
 
 curl -sI https://dns.lehaus.io | head -3
 # HTTP/2 200   (or 302)
-
-dig +short resolvr.lehaus.io
-# 100.x.y.z
 ```
 
-Use `https://dns.lehaus.io` on the tailnet from now on (not bare `:5380`). Resolvr comes up in §7.
+Use `https://dns.lehaus.io` on the tailnet from now on (not bare `:5380`). Next: swap in the modern console (§7).
 
 ---
 
-## 7. Resolvr (Technitium dashboard)
+## 7. technitium-console
 
-[Resolvr](https://github.com/bassem-elsodany/resolvr-dns-dashboard) is a mostly read-only monitoring UI for Technitium (traffic, clients, query logs, blocking, cache). Runs **natively** (Node.js + systemd), same pattern as Caddy: system user, files under `/var/lib/resolvr`, env file, unit. One Node process serves the API **and** the built SPA (`STATIC_DIR`) on `127.0.0.1:8787`; Caddy terminates TLS on the tailnet. Needs Technitium **Query Logs** enabled (§4e — in-memory is fine). After `rpib` joins the cluster, Overview can scope **Whole cluster** or a single node (Technitium v14+).
+[technitium-console](https://github.com/byGarcia/technitium-console) replaces Technitium’s stock web UI with a modern console (Clients page, cluster views, better dashboard, mobile layout). **No second service** — static files served by Technitium on `:5380`. Same Technitium users/permissions; same Caddy URL (`https://dns.lehaus.io`). Independent project (GPL-3.0), not affiliated with Technitium.
 
-Requires **Node.js 24+** (Resolvr’s baseline). `better-sqlite3` needs a native compile → `build-essential` + `python3`.
+Match console release to your Technitium version ([changelog matrix](https://github.com/byGarcia/technitium-console/blob/main/CHANGELOG.md)): **1.4.x** for Technitium **15.5 / 15.6**. First install may restart `dns` once; updates usually do not.
 
-```bash
-# Install Node.js 24 (NodeSource) + toolchain for better-sqlite3.
-
-curl -fsSL https://deb.nodesource.com/setup_24.x | sudo -E bash -
-sudo apt install -y nodejs build-essential python3
-node -v
-# v24.x.x
-npm -v
-# 10.x or newer
-```
+Because the web UI is localhost-only behind Caddy, pass `--url` so the installer can health-check:
 
 ```bash
-# Locked-down resolvr system user + data dirs (same idea as the caddy user).
+# Install / update technitium-console into its own www folder (Technitium 15.5+
+# systemd). Checks http://127.0.0.1:5380 before and after.
 
-sudo useradd --system --home-dir /var/lib/resolvr --shell /usr/sbin/nologin resolvr 2>/dev/null || true
-sudo mkdir -p /var/lib/resolvr/{data,dist,public,node_modules}
-sudo chown -R resolvr:resolvr /var/lib/resolvr
-sudo chmod 750 /var/lib/resolvr
-sudo passwd --lock resolvr
-```
+curl -sSL https://raw.githubusercontent.com/byGarcia/technitium-console/main/install.sh \
+  | sudo sh -s -- --url http://127.0.0.1:5380 --yes
 
-```bash
-# Clone a tagged release, build backend + frontend, install into /var/lib/resolvr
-# (STATIC_DIR=public → same-origin UI+API, correct behind Caddy).
-
-RESOLVR_VER=v1.3.2
-sudo rm -rf /tmp/resolvr-src
-git clone --depth 1 --branch "$RESOLVR_VER" \
-  https://github.com/bassem-elsodany/resolvr-dns-dashboard.git /tmp/resolvr-src
-
-cd /tmp/resolvr-src/backend
-npm ci
-npm run build
-npm prune --omit=dev
-
-cd /tmp/resolvr-src/frontend
-npm ci
-npm run build
-
-sudo rm -rf /var/lib/resolvr/dist /var/lib/resolvr/node_modules /var/lib/resolvr/public
-sudo mkdir -p /var/lib/resolvr/{dist,public,node_modules}
-sudo cp -a /tmp/resolvr-src/backend/dist/. /var/lib/resolvr/dist/
-sudo cp -a /tmp/resolvr-src/backend/node_modules/. /var/lib/resolvr/node_modules/
-sudo install -m 644 /tmp/resolvr-src/backend/package.json /var/lib/resolvr/package.json
-sudo cp -a /tmp/resolvr-src/frontend/dist/. /var/lib/resolvr/public/
-sudo chown -R resolvr:resolvr /var/lib/resolvr
-rm -rf /tmp/resolvr-src
-
-test -f /var/lib/resolvr/dist/server.js && test -f /var/lib/resolvr/public/index.html && echo OK
-# OK
-```
-
-```bash
-# Seed passwords (first empty DB only) + COOKIE_SECURE for HTTPS behind Caddy.
-# Edit ADMIN_PASSWORD / VIEWER_PASSWORD before first start.
-
-sudo tee /var/lib/resolvr/resolvr.env >/dev/null <<'EOF'
-PORT=8787
-STATIC_DIR=/var/lib/resolvr/public
-DB_PATH=/var/lib/resolvr/data/resolvr.db
-ADMIN_USERNAME=admin
-ADMIN_PASSWORD=change-me-on-first-login
-VIEWER_USERNAME=viewer
-VIEWER_PASSWORD=change-me-on-first-login
-COOKIE_SECURE=true
-NODE_ENV=production
-EOF
-sudo nano /var/lib/resolvr/resolvr.env
-sudo chown resolvr:resolvr /var/lib/resolvr/resolvr.env
-sudo chmod 600 /var/lib/resolvr/resolvr.env
-```
-
-```bash
-# systemd unit — mirrors caddy.service shape (User=, EnvironmentFile=, Restart=).
-# IPAddressAllow restricts peers to loopback so only Caddy on this host can reach :8787
-# (Resolvr itself listens on all interfaces; it has no HOST bind knob).
-
-sudo tee /etc/systemd/system/resolvr.service >/dev/null <<'EOF'
-[Unit]
-Description=Resolvr Technitium dashboard
-After=network-online.target dns.service
-Wants=network-online.target
-
-[Service]
-Type=simple
-User=resolvr
-Group=resolvr
-WorkingDirectory=/var/lib/resolvr
-Environment=HOME=/var/lib/resolvr
-EnvironmentFile=/var/lib/resolvr/resolvr.env
-ExecStart=/usr/bin/node /var/lib/resolvr/dist/server.js
-Restart=on-failure
-RestartSec=5
-NoNewPrivileges=true
-PrivateTmp=true
-ProtectSystem=strict
-ProtectHome=true
-ReadWritePaths=/var/lib/resolvr/data
-IPAddressDeny=any
-IPAddressAllow=127.0.0.1/32 ::1/128
-
-[Install]
-WantedBy=multi-user.target
-EOF
-
-sudo systemctl daemon-reload
-sudo systemctl enable --now resolvr.service
-
-systemctl is-active resolvr
+systemctl is-active dns
 # active
 
-sudo ss -tlnp | grep ':8787'
-# ...:8787 ...node...
+curl -sI http://127.0.0.1:5380/ | head -3
+# HTTP/1.1 200   (or 302)
 
-curl -sI http://127.0.0.1:8787/healthz | head -3
-# HTTP/1.1 200
-
-sudo systemctl reload caddy
-curl -sI https://resolvr.lehaus.io | head -3
+curl -sI https://dns.lehaus.io | head -3
 # HTTP/2 200   (or 302)
 ```
 
-### Connect to Technitium
+Sign in at `https://dns.lehaus.io` with the same Technitium `admin` account. You should see the new console (Dashboard / Clients / Blocking, etc.).
 
-1. Browser (tailnet): `https://resolvr.lehaus.io` — sign in as `admin` / the password you set.
-2. **Users** — change admin (and viewer) passwords immediately.
-3. Technitium → **Administration → Sessions → Create Token** — copy it.
-4. Resolvr → **Connection Settings**:
-   - **Base URL:** `http://127.0.0.1:5380`
-   - **API token:** paste the Technitium token → save
-5. Open **Overview** / **Query Logs** — if Query Logs complains, re-check §4e (`enableLogging` / `useInMemoryDb`).
+```bash
+# Optional — pin a release tag (example: latest 1.4.x at time of writing).
 
-Omit `VIEWER_*` from `resolvr.env` before first start if you don’t want a seeded viewer (only applies on an empty DB).
+curl -sSL https://raw.githubusercontent.com/byGarcia/technitium-console/main/install.sh \
+  | sudo sh -s -- --url http://127.0.0.1:5380 --yes --version v1.4.7
+```
 
-Upgrade later: re-run the clone/build/rsync block with a newer `RESOLVR_VER`, then `sudo systemctl restart resolvr`.
+```bash
+# Uninstall — restore stock Technitium console.
+
+curl -sSL https://raw.githubusercontent.com/byGarcia/technitium-console/main/install.sh \
+  | sudo sh -s -- --uninstall --yes
+```
+
+Re-run the install command after Technitium or console upgrades (no separate Node/Docker stack).
 
 ---
 
@@ -732,17 +621,14 @@ After that looks good: remove old DHCP DNS / stop Pi-hole on `rpcmiv` / drop old
 ## Quick health paste
 
 ```bash
-# One-shot status: services up, listeners correct, DNS + HTTPS + Resolvr OK.
+# One-shot status: services up, listeners correct, DNS + HTTPS OK.
 
-systemctl is-active dns tailscaled caddy resolvr
-# active active active active
+systemctl is-active dns tailscaled caddy
+# active active active
 
 sudo ss -ulnp | grep ':53'
 sudo ss -tlnp | grep '127.0.0.1:5380'
-sudo ss -tlnp | grep ':8787'
 sudo ss -tlnp | grep caddy
 dig +short example.com @127.0.0.1
 curl -sI https://dns.lehaus.io | head -2
-curl -sI https://resolvr.lehaus.io | head -2
-curl -s http://127.0.0.1:8787/healthz
 ```
